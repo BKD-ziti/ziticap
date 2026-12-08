@@ -22,10 +22,14 @@ Built on WebCodecs (via [Mediabunny](https://mediabunny.dev)), with no ffmpeg.wa
 1. Decode each frame with the hardware decoder and keep it in its native YUV form (I420, NV12, 4:2:2, 4:4:4, 10/12-bit).
 2. Render captions with the *same* renderer the preview uses (laid out in video-pixel units, so the preview is the export) onto a transparent overlay, mapped into the file's stored orientation.
 3. Convert the caption colors into the **source's own color space** (matrix, full/limited range, BT.709/BT.601/BT.2020 primaries, SDR/HLG/PQ transfer, with graphics white at the BT.2408 reference level for HDR) and alpha-blend them into the Y/U/V planes. Pixels outside the captions are never converted, and frames without captions go to the encoder untouched.
-4. Encode with the source codec when the device supports it (otherwise H.264), at a bitrate matched to the source, and tag the output with the input's color space. Rotation stays as metadata, just like the original.
+4. Encode with the source codec when the device supports it (otherwise H.264), at a bitrate matched to the source, and label the output with the color space the decoded frames are in — written into the file's own color box (`colr` / WebM Colour) even when the device's encoder doesn't report one. Rotation stays as metadata, just like the original.
 5. Copy every audio packet untouched, keep metadata tags, and write a fast-start MP4 (index first) to on-disk browser storage (OPFS), so long 4K files don't exhaust phone memory.
 
+**Frames the browser won't hand over.** Safari, and Chrome on a Mac with hardware decoding, keep 10-bit HEVC frames (iPhone HDR video, the iPhone camera's default) as opaque GPU images. Drawing those on a canvas would tone-map HDR to SDR and color-manage everything to sRGB. Instead ZitiCap uploads each frame to WebGL with color management off, *measures* the browser's remaining YUV→RGB step on that device with test colors in the video's own color space, and reverses it in a shader — getting the source's own Y′CbCr back, HDR included — then continues exactly like the direct path. If the measurement shows the browser is still converting colors, it falls back to a canvas path and says so in the export notes.
+
 Verified on test files (Rec.709 1080p30, untagged 1080×1920 29.97 fps, Rec.601 full-range, 10-bit HDR HLG BT.2020, rotated portrait, VP9/Opus WebM). Resolution, rotation, frame count, frame rate, duration and color tags match, audio is byte-identical, and luma PSNR is 50–56 dB away from the captions.
+
+Color is checked patch by patch (color bars, near-black steps, skin, sauce-red, basil-green), each file decoded with its own color tags as a player would: the direct path matches the source within 0–1 levels out of 255 (Rec.709, Rec.601, full-range, untagged, rotated, 720p→1080p, 10-bit HLG in VP9 and AV1), and the GPU read path within 1–3 levels — below what's visible. Both the container's color box and the bitstream carry the source's color space.
 
 Notes: browsers' encoders here are 8-bit, so a 10-bit HDR source keeps its HDR color space (BT.2020 + HLG/PQ) at 8-bit depth. Untagged sources are labelled with the color space they decode as (BT.709 for HD), because encoders can't write "unspecified", so they look identical.
 
@@ -67,6 +71,7 @@ src/lib/render.ts      caption renderer (shared by preview + export)
 src/lib/exporter.ts    WebCodecs burn-in pipeline
 src/lib/composite.ts   caption blending in the source's YUV planes and color space
 src/lib/scale.ts       GPU YUV resize (1080p / 4K), Catmull-Rom
+src/lib/opaque.ts      reads opaque GPU frames (iPhone HDR on Safari / Chrome Mac) back to the source's YUV
 src/lib/yuv.ts         GPU RGB → YUV converter (compatibility path)
 src/lib/opfs.worker.ts disk-backed export writer for older Safari
 src/lib/vocab.ts       word fixes (BKDziti) and protected spellings

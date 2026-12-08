@@ -6,8 +6,13 @@
  *  the output carries the input's colour space (matrix, range, primaries, transfer — HDR included),
  *  resolution, rotation metadata and frame timestamps. Audio packets are copied bit-for-bit.
  *
- *  Compatibility path (unusual decoder output): draw on a canvas, convert on the GPU using the
- *  source's matrix and range, tag with the source's colour space.
+ *  GPU read path (frames the browser keeps opaque, e.g. iPhone HDR/10-bit HEVC on Safari or on
+ *  Chrome for Mac): upload each frame to WebGL with colour management off, undo the browser's
+ *  measured YUV→RGB step to get the source's own Y′CbCr back (see opaque.ts), then continue exactly
+ *  like the direct path. Colours and HDR are kept.
+ *
+ *  Canvas path (last resort): draw on a 2D canvas, convert on the GPU using the source's matrix and
+ *  range. The browser colour-manages canvas drawing, so colours can shift slightly and HDR becomes SDR.
  */
 import {
   BufferTarget,
@@ -34,13 +39,20 @@ import { YuvCompositor, compositeSupported } from './composite';
 import { ensureFont } from './fonts';
 import { Yuv420Converter } from './yuv';
 import { YuvScaler, scalerSupported, targetSize, type OutputResolution } from './scale';
+import { OpaqueFrameReader, likelyHighBitDepth } from './opaque';
 import type { CaptionStyle, Cue, MediaInfo } from './types';
 
 export type ExportQuality = 'match' | 'high' | 'smaller';
 
+/** 'auto' picks the best path for the file; 'gpu' and 'canvas' force a fallback (used for retries and testing). */
+export type ExportPipeline = 'auto' | 'gpu' | 'canvas';
+type PipelineUsed = 'direct' | 'gpu' | 'canvas';
+
 export interface ExportOptions {
   quality: ExportQuality;
-  /** Internal: retry through the RGB path. */
+  /** Which pipeline to use. Default 'auto' (with automatic fallback if a path fails on this device). */
+  pipeline?: ExportPipeline;
+  /** @deprecated Same as pipeline: 'canvas'. */
   forceRgb?: boolean;
   /** Output size. 'original' keeps the source size; 1080p/4K resize, always keeping the aspect ratio. */
   resolution?: OutputResolution;
@@ -160,19 +172,35 @@ function targetBitrate(media: MediaInfo, codec: VideoCodec, q: ExportQuality, W:
 }
 
 export async function exportVideo(file: File, media: MediaInfo, cues: Cue[], style: CaptionStyle, opts: ExportOptions): Promise<ExportResult> {
-  try {
-    return await exportOnce(file, media, cues, style, opts);
-  } catch (e) {
-    // An unusual decoder output on this device? Retry once through the universal RGB path.
-    if ((e as Error).name === 'AbortError' || opts.forceRgb || opts.signal.aborted) throw e;
-    console.warn('[ziticap] direct export failed, retrying via RGB path', e);
-    const res = await exportOnce(file, media, cues, style, { ...opts, forceRgb: true });
-    res.notes.push('Used the compatibility pipeline on this device.');
-    return res;
+  const forced = opts.forceRgb ? 'canvas' : opts.pipeline && opts.pipeline !== 'auto' ? opts.pipeline : null;
+  let pipeline: ExportPipeline = forced ?? 'auto';
+  for (;;) {
+    const used: { path: PipelineUsed | null } = { path: null };
+    try {
+      return await exportOnce(file, media, cues, style, { ...opts, pipeline }, used);
+    } catch (e) {
+      if ((e as Error).name === 'AbortError' || opts.signal.aborted || forced) throw e;
+      // Something on this device didn't like that path: step down to the next one that keeps colours
+      // (direct → GPU read), and only then to the canvas path.
+      const next: ExportPipeline | null = used.path === 'direct' ? 'gpu' : used.path === 'gpu' ? 'canvas' : null;
+      if (!next) throw e;
+      console.warn(`[ziticap] ${used.path} export failed, retrying via the ${next} path`, e);
+      pipeline = next;
+    }
   }
 }
 
-async function exportOnce(file: File, media: MediaInfo, cues: Cue[], style: CaptionStyle, opts: ExportOptions): Promise<ExportResult> {
+const sameColorSpace = (a: VideoColorSpaceInit | null | undefined, b: VideoColorSpaceInit) =>
+  !!a && (a.primaries ?? null) === (b.primaries ?? null) && (a.transfer ?? null) === (b.transfer ?? null) && (a.matrix ?? null) === (b.matrix ?? null) && !!a.fullRange === !!b.fullRange;
+
+async function exportOnce(
+  file: File,
+  media: MediaInfo,
+  cues: Cue[],
+  style: CaptionStyle,
+  opts: ExportOptions,
+  used: { path: PipelineUsed | null },
+): Promise<ExportResult> {
   if (!webCodecsSupported()) throw new Error('This browser can’t encode video. Use a current Chrome, Edge, Safari (iOS 17+), or Firefox.');
   const cont = pickContainer(media);
   const { target, streaming, finish, kind: targetKind } = await makeTarget(cont.ext);
@@ -182,6 +210,7 @@ async function exportOnce(file: File, media: MediaInfo, cues: Cue[], style: Capt
   const notes: string[] = [];
   const baseName = media.name.replace(/\.[^.]+$/, '');
   let wakeLock: { release(): Promise<void> } | null = null;
+  let gpuReaderToDispose: OpaqueFrameReader | null = null;
   try {
     wakeLock = await (navigator as unknown as { wakeLock?: { request(t: string): Promise<{ release(): Promise<void> }> } }).wakeLock?.request('screen') ?? null;
   } catch {
@@ -204,11 +233,13 @@ async function exportOnce(file: File, media: MediaInfo, cues: Cue[], style: Capt
     // Look at one decoded frame to learn the decoder's pixel format and colour interpretation.
     let probeFormat: string | null = null;
     let probeCS: VideoColorSpaceInit = {};
+    let probed = false;
     let probeW = vTrack.codedWidth;
     let probeH = vTrack.codedHeight;
     try {
       const s = await new VideoSampleSink(vTrack).getSample(await vTrack.getFirstTimestamp());
       if (s) {
+        probed = true;
         probeFormat = s.format;
         probeCS = { ...s.colorSpace } as VideoColorSpaceInit;
         probeW = s.visibleRect.width;
@@ -218,37 +249,52 @@ async function exportOnce(file: File, media: MediaInfo, cues: Cue[], style: Capt
     } catch (e) {
       console.warn('[ziticap] frame probe failed', e);
     }
-    // Colour tags to write: the input's own, with any gaps filled the way players fill them
-    // (the decoder's YUV interpretation if it gave one; otherwise BT.709 for HD, BT.601 for SD).
-    const yuvProbe = !!probeFormat && !/^(RGB|BGR)/.test(probeFormat);
+    // What the decoded pixels actually are. The decoder's own description of its frames comes first:
+    // it's what the browser itself uses to show them, and some decoders hand back frames in a different
+    // range or matrix than the file declares (e.g. full-range frames from a limited-range file). Gaps are
+    // filled from the file's tags, then the way players fill them (BT.709 for HD, BT.601 for SD).
+    // Opaque (format null) frames still carry a colour space, so they count as YUV here.
+    const frameIsYuv = probed && (probeFormat === null || !/^(RGB|BGR)/.test(probeFormat));
     const sd = Math.min(vTrack.displayWidth, vTrack.displayHeight) < 720;
     const fallbackCS: VideoColorSpaceInit = sd
       ? { primaries: 'smpte170m', transfer: 'smpte170m', matrix: 'smpte170m', fullRange: false }
       : { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false };
     const pick = <K extends keyof VideoColorSpaceInit>(k: K) =>
-      (trackCS[k] ?? (yuvProbe ? probeCS[k] : undefined) ?? fallbackCS[k] ?? null) as VideoColorSpaceInit[K];
+      ((frameIsYuv ? probeCS[k] : undefined) ?? trackCS[k] ?? fallbackCS[k] ?? null) as VideoColorSpaceInit[K];
     const tags: VideoColorSpaceInit = { primaries: pick('primaries'), transfer: pick('transfer'), matrix: pick('matrix'), fullRange: pick('fullRange') ?? false };
+    const disagree = frameIsYuv ? (['primaries', 'transfer', 'matrix', 'fullRange'] as const).filter((k) => probeCS[k] != null && trackCS[k] != null && probeCS[k] !== trackCS[k]) : [];
+    if (disagree.length)
+      console.warn(`[ziticap] decoder describes its frames differently from the file (${disagree.map((k) => `${k}: ${probeCS[k]} vs ${trackCS[k]}`).join(', ')}); using the decoder's description, which matches the pixels`);
     if (!trackCS.primaries && !trackCS.matrix && !trackCS.transfer) notes.push(`Source had no colour tags; output is labelled with the colour space it decodes as (${tags.matrix}), so it looks identical.`);
-    console.info(`[ziticap] source frames: ${probeFormat ?? 'opaque'} ${probeW}×${probeH}, rotation ${rotation}, colour ${JSON.stringify(trackCS)}`);
+    console.info(`[ziticap] source frames: ${probeFormat ?? 'opaque'} ${probeW}×${probeH}, rotation ${rotation}, file colour ${JSON.stringify(trackCS)}, frame colour ${JSON.stringify(probeCS)}`);
 
     // Output display size (resolution preset, aspect ratio preserved).
     const [DW, DH] = targetSize(vTrack.displayWidth, vTrack.displayHeight, opts.resolution ?? 'original');
     const resized = DW !== vTrack.displayWidth || DH !== vTrack.displayHeight;
     const quarter = rotation === 90 || rotation === 270;
-    // Direct path: composite in the source's own YUV planes (exact colour space, rotation kept as metadata).
-    const direct =
-      !opts.forceRgb &&
-      compositeSupported(probeFormat) &&
-      (!resized || scalerSupported(probeFormat)) &&
-      !flip &&
-      par.num === par.den &&
-      probeW % 2 === 0 &&
-      probeH % 2 === 0;
-    // Encoded frame size: coded (pre-rotation) size on the direct path, display size on the RGB path.
-    let W = direct ? (resized ? (quarter ? DH : DW) : probeW) : DW;
-    let H = direct ? (resized ? (quarter ? DW : DH) : probeH) : DH;
-    if (W % 2) W -= 1;
-    if (H % 2) H -= 1;
+    // Direct and GPU paths composite into the source's own YUV (exact colour space, rotation kept as
+    // metadata), so they share the same geometry requirements.
+    const pipeline: ExportPipeline = opts.forceRgb ? 'canvas' : opts.pipeline ?? 'auto';
+    const yuvGeometry = !flip && par.num === par.den && probeW % 2 === 0 && probeH % 2 === 0;
+    const even = (v: number) => (v % 2 ? v - 1 : v);
+    const codedW = even(resized ? (quarter ? DH : DW) : probeW);
+    const codedH = even(resized ? (quarter ? DW : DH) : probeH);
+    let path: PipelineUsed = 'canvas';
+    let gpuReader: OpaqueFrameReader | null = null;
+    if (pipeline === 'auto' && yuvGeometry && compositeSupported(probeFormat) && (!resized || scalerSupported(probeFormat))) path = 'direct';
+    else if (pipeline !== 'canvas' && yuvGeometry) {
+      // Frames we can't read as planes (opaque GPU frames, e.g. 10-bit HEVC on Safari / Chrome for Mac):
+      // read them through WebGL with the browser's conversion measured and undone. Calibrate with the
+      // colour space the real frames carry, so the browser treats the test colours exactly the same way.
+      gpuReader = OpaqueFrameReader.create(probed ? probeCS : tags, likelyHighBitDepth(tags, media.hdr) ? 10 : 8, probeW, probeH, codedW, codedH);
+      gpuReaderToDispose = gpuReader;
+      if (gpuReader) path = 'gpu';
+    }
+    used.path = path;
+    const direct = path !== 'canvas';
+    // Encoded frame size: coded (pre-rotation) size on the direct/GPU paths, display size on the canvas path.
+    const W = direct ? codedW : even(DW);
+    const H = direct ? codedH : even(DH);
     if (resized) notes.push(`${DW * DH > vTrack.displayWidth * vTrack.displayHeight ? 'Upscaled' : 'Downscaled'} from ${vTrack.displayWidth}×${vTrack.displayHeight} to ${DW}×${DH} (bicubic); captions are rendered natively at the new size.`);
 
     const supported = output.format.getSupportedVideoCodecs();
@@ -287,23 +333,27 @@ async function exportOnce(file: File, media: MediaInfo, cues: Cue[], style: Capt
     const quality = bitrate ? new Quality({ bitrate, bitrateMode: 'variable' }) : new Quality('high');
 
     if (direct) {
-      // Tag output exactly like the input; fill unknowns from the decoder only for the caption colour maths.
+      // Tag the output with exactly the colour space the decoded pixels are in (see `tags` above).
       // An untagged file is shown by browsers and phones using the decoder's assumption (BT.709 for HD,
       // BT.601 for SD). Encoders can't write "unspecified" (they'd silently substitute and convert), so we
       // label the output with exactly the colour space the source is decoded and displayed in.
-      const mathCs: VideoColorSpaceInit = { ...probeCS, ...Object.fromEntries(Object.entries(trackCS).filter(([, v]) => v != null)) };
-      const comp = new YuvCompositor(resized ? 'I420' : probeFormat!, W, H, rotation, tags, mathCs);
-      const scaler = resized ? new YuvScaler(probeFormat!, probeW, probeH, W, H) : null;
-      if (scaler && probeFormat && /P1[02]/.test(probeFormat))
-        notes.push(`${media.hdr ? 'HDR' : 'High bit-depth'} colour space kept (${[tags.primaries, tags.transfer].filter(Boolean).join(' / ') || 'as source'}); encoded at 8-bit, the depth this browser can encode.`);
+      const comp = new YuvCompositor(resized || gpuReader ? 'I420' : probeFormat!, W, H, rotation, tags, tags);
+      // Frames that need converting before compositing: opaque GPU frames, or a 1080p/4K resize.
+      const reader: { layout: PlaneLayout[]; scale(s: VideoSample): Promise<Uint8Array<ArrayBuffer>> } | null =
+        gpuReader ?? (resized ? new YuvScaler(probeFormat!, probeW, probeH, W, H) : null);
+      const hdrNote = `${media.hdr ? 'HDR' : 'High bit-depth'} colour space kept (${[tags.primaries, tags.transfer].filter(Boolean).join(' / ') || 'as source'}); encoded at 8-bit, the depth this browser can encode.`;
+      if (gpuReader) {
+        notes.push('This browser keeps this video’s frames on the GPU, so ZitiCap measured its colour conversion and reversed it to keep the original colours.');
+        if (likelyHighBitDepth(tags, media.hdr)) notes.push(hdrNote);
+      } else if (resized && probeFormat && /P1[02]/.test(probeFormat)) notes.push(hdrNote);
       // Untouched frames can only skip the copy if the file is fully tagged and the decoder reports the same tags.
       // (For untagged files, decoders report defaults but treat frames as "unspecified", which encoders then convert.)
       const fullyTagged = !!(trackCS.primaries && trackCS.transfer && trackCS.matrix && trackCS.fullRange != null);
       const sameTags = (cs: VideoColorSpaceInit) =>
         fullyTagged &&
         (cs.primaries ?? null) === tags.primaries && (cs.transfer ?? null) === tags.transfer && (cs.matrix ?? null) === tags.matrix && !!cs.fullRange === !!tags.fullRange;
-      if (comp.downconvert) notes.push(`${media.hdr ? 'HDR' : 'High bit-depth'} colour space kept (${[tags.primaries, tags.transfer].filter(Boolean).join(' / ') || 'as source'}); encoded at 8-bit, the depth this browser can encode.`);
-      console.info(`[ziticap] export ${W}x${H} rot ${rotation} ${codec} @ ${bitrate ?? 'auto'} bps · direct ${probeFormat} compositing · tags ${JSON.stringify(tags)}`);
+      if (comp.downconvert) notes.push(hdrNote);
+      console.info(`[ziticap] export ${W}x${H} rot ${rotation} ${codec} @ ${bitrate ?? 'auto'} bps · ${path} ${probeFormat ?? 'opaque'} compositing · tags ${JSON.stringify(tags)}`);
       // Mediabunny would re-render rotated frames through RGB if we used a per-frame callback, so the video
       // track is driven here directly: decode → composite in YUV → encode, keeping the input's rotation matrix.
       // WebM: start the timeline at the true first timestamp (slightly negative with Opus pre-skip) so every
@@ -311,7 +361,23 @@ async function exportOnce(file: File, media: MediaInfo, cues: Cue[], style: Capt
       // MP4 represents encoder priming with an edit list, so its timeline starts at 0 as usual.
       const trimStart = cont.kind === 'webm' ? firstTs : Math.max(0, firstTs);
       const stats = await vTrack.computePacketStats().catch(() => null);
-      const vSource = new VideoSampleSource({ codec, quality });
+      // The file's colour label (MP4 'colr' box / WebM Colour element) is written from what the encoder
+      // reports. Some encoders (Safari, some hardware encoders) report nothing or their own default, and
+      // the file then gets no label and plays in the wrong colours. Encoders don't convert YUV input, so
+      // the frames' colour space is the truth: always label the file with it.
+      let reported = false;
+      const vSource = new VideoSampleSource({
+        codec,
+        quality,
+        onEncodedPacket: (_packet, meta) => {
+          const dc = meta?.decoderConfig;
+          if (!dc) return;
+          if (!reported && !sameColorSpace(dc.colorSpace, tags))
+            console.warn(`[ziticap] encoder reported colour space ${JSON.stringify(dc.colorSpace ?? null)}; labelling the file ${JSON.stringify(tags)} (the frames' colour space)`);
+          reported = true;
+          dc.colorSpace = { ...tags };
+        },
+      });
       output.addVideoTrack(vSource, {
         transformationMatrix: await vTrack.getTransformationMatrix(),
         maximumPacketCount: (stats?.packetCount ?? Math.ceil(media.duration * 240)) + 64,
@@ -350,11 +416,11 @@ async function exportOnce(file: File, media: MediaInfo, cues: Cue[], style: Capt
               return captionRect(ctx, cue, style, DW, DH);
             };
             let frame: VideoFrame | null;
-            if (scaler) {
+            if (reader) {
               const t0 = performance.now();
-              const buf = await scaler.scale(sample);
+              const buf = await reader.scale(sample);
               const t1 = performance.now();
-              frame = comp.frameFromBuffer(buf, scaler.layout, sample.microsecondTimestamp, sample.microsecondDuration, DW, DH, draw);
+              frame = comp.frameFromBuffer(buf, reader.layout, sample.microsecondTimestamp, sample.microsecondDuration, DW, DH, draw);
               timing.scale += t1 - t0;
               timing.composite += performance.now() - t1;
             } else {
@@ -392,7 +458,8 @@ async function exportOnce(file: File, media: MediaInfo, cues: Cue[], style: Capt
       const name = `${baseName}-captioned.${cont.ext}`;
       return { file: await finish(name, cont.mime), codec, width: DW, height: DH, bitrate, notes };
     } else {
-      // RGB fallback: draw the frame on a canvas, then convert on the GPU using the source's matrix and range.
+      // Canvas fallback: draw the frame on a canvas, then convert on the GPU using the source's matrix and range.
+      // The browser colour-manages canvas drawing, so this is only used when the direct and GPU paths can't run.
       if (W !== DW || H !== DH) notes.push(`Trimmed 1px to ${W}×${H} (encoders require even dimensions).`);
       // (The canvas draw below also performs any 1080p/4K resize.)
       const tr = trackCS.transfer as string | null | undefined;
@@ -403,7 +470,8 @@ async function exportOnce(file: File, media: MediaInfo, cues: Cue[], style: Capt
       if (!ctx) throw new Error('Canvas unavailable.');
       ctx.imageSmoothingQuality = 'high';
       const outCS: VideoColorSpaceInit = hdr ? { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false } : tags;
-      if (hdr) notes.push('HDR source on this browser: exported in standard dynamic range (BT.709).');
+      if (hdr) notes.push('HDR source on this browser: exported in standard dynamic range (BT.709), so colours and brightness will differ from the original.');
+      else notes.push('Used this browser’s compatibility path; colours can differ slightly from the original.');
       let yuv: Yuv420Converter | null = null;
       if (Yuv420Converter.supported(W, H)) {
         try {
@@ -459,6 +527,7 @@ async function exportOnce(file: File, media: MediaInfo, cues: Cue[], style: Capt
     throw e;
   } finally {
     input.dispose();
+    gpuReaderToDispose?.dispose();
     wakeLock?.release().catch(() => {});
   }
 }
