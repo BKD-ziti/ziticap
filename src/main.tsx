@@ -35,10 +35,11 @@ if (crashed?.kind === 'audio') {
     notice = `Your device ran out of memory loading the ${from} model, so ZitiCap switched to ${to.name}. For the most accurate captions on a phone, use Groq in Settings.`;
   } else notice = 'Your device ran out of memory during transcription. Close other apps and try again, or use Groq in Settings.';
 } else if (crashed?.kind === 'export') {
+  const at = typeof crashed.progress === 'number' ? ` at ${crashed.progress}%` : '';
   notice =
     crashed.resolution && crashed.resolution !== 'original'
-      ? `The ${String(crashed.resolution).toUpperCase()} export ran out of memory on this device. Try “Original” resolution.`
-      : 'The export ran out of memory on this device. Close other apps and try again.';
+      ? `The ${String(crashed.resolution).toUpperCase()} export ran out of memory on this device${at}. Try “Original” resolution.`
+      : `The export ran out of memory on this device${at}. Your captions are saved. Close other apps (especially the camera and other browser tabs) and export again — ZitiCap now frees its speech model and preview before exporting.`;
 }
 
 render(<App />, document.getElementById('app')!);

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { downloadText, exportVideo, saveFile, webCodecsSupported, type ExportQuality, type ExportResult } from '../lib/exporter';
 import { toASS, toSRT, toTXT, toVTT } from '../lib/formats';
 import { formatBytes, formatTime } from '../lib/media';
-import { toastStore } from '../lib/session';
+import { freeMemoryForExport, toastStore } from '../lib/session';
 import { editor, getVideo, setBusy, useStore } from '../lib/store';
 import { IDownload, IExport, IShare, ICheck } from './icons';
 import { targetSize, type OutputResolution } from '../lib/scale';
@@ -34,6 +34,7 @@ export function ExportPanel() {
   const run = async () => {
     if (!file || !m) return toastStore.show('Re-select the source video first.', true);
     getVideo()?.pause();
+    freeMemoryForExport();
     abort.current = new AbortController();
     setResult(null);
     if (resultUrl) URL.revokeObjectURL(resultUrl);

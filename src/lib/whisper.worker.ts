@@ -9,6 +9,30 @@ env.useBrowserCache = true;
 type ASR = (audio: Float32Array, opts: Record<string, unknown>) => Promise<{ text: string; chunks?: { text: string; timestamp: [number, number | null] }[] }>;
 
 let asr: ASR | null = null;
+/** Encoder frames (50 per second) of real audio in the clip being transcribed right now. */
+let realFrames = 0;
+
+/**
+ * Keep word alignment inside the real audio.
+ *
+ * Whisper always listens to a 30-second window; a shorter clip is padded with silence. Word times come
+ * from lining the words up against that window (cross-attention + dynamic time warping), and the line-up
+ * must stop where the real audio ends: OpenAI's Whisper and the Python library crop it to
+ * `num_frames // 2` encoder frames. Transformers.js 4.3 passes the mel-frame count without halving it
+ * (and in its multi-pass mode, the whole 30 s), so the line-up runs on into the padding, and the last
+ * word before a pause drifts seconds late into the silence. Here the crop is put back.
+ */
+function keepAlignmentInsideAudio(pipe: unknown) {
+  const model = (pipe as { model?: Record<string, unknown> }).model;
+  const orig = model?._extract_token_timestamps as ((...a: unknown[]) => unknown) | undefined;
+  if (!model || typeof orig !== 'function' || model.__ziticapCrop) return;
+  model._extract_token_timestamps = function (this: unknown, outputs: unknown, heads: unknown, numFrames: number | null | undefined, ...rest: unknown[]) {
+    const cap = realFrames > 0 ? realFrames : null;
+    const frames = cap === null ? numFrames : numFrames == null ? cap : Math.min(numFrames, cap);
+    return orig.call(this, outputs, heads, frames, ...rest);
+  };
+  model.__ziticapCrop = true;
+}
 let loadedKey = '';
 let activeDevice: 'webgpu' | 'wasm' = 'wasm';
 let wordMode = true;
@@ -57,6 +81,7 @@ async function load(model: string, device: 'auto' | 'webgpu' | 'wasm', lowMemory
   };
   try {
     asr = (await pipeline('automatic-speech-recognition', model, { device: dev, dtype, progress_callback } as never)) as unknown as ASR;
+    keepAlignmentInsideAudio(asr);
     activeDevice = dev;
   } catch (e) {
     if (dev === 'webgpu' && !(lowMemory && large)) {
@@ -67,6 +92,7 @@ async function load(model: string, device: 'auto' | 'webgpu' | 'wasm', lowMemory
         dtype: { encoder_model: 'q8', decoder_model_merged: 'q8' },
         progress_callback,
       } as never)) as unknown as ASR;
+      keepAlignmentInsideAudio(asr);
       activeDevice = 'wasm';
     } else throw e;
   }
@@ -75,16 +101,19 @@ async function load(model: string, device: 'auto' | 'webgpu' | 'wasm', lowMemory
   post({ type: 'ready', device: activeDevice });
 }
 
-interface OutWord { text: string; start: number; end: number }
+interface OutWord { text: string; start: number; end: number; phrase?: { id: number; start: number; end: number } }
 
-/** Spread words of a segment across its span, weighted by length (fallback when word timing is unavailable). */
-function distribute(text: string, start: number, end: number): OutWord[] {
+/**
+ * Spread words of a segment across its span, weighted by length (fallback when word timing is
+ * unavailable). The phrase is kept so the page can re-spread them over the actual speech.
+ */
+function distribute(text: string, start: number, end: number, id: number): OutWord[] {
   const parts = text.trim().split(/\s+/).filter(Boolean);
   const total = parts.reduce((s, p) => s + p.length + 1, 0) || 1;
   let t = start;
   return parts.map((p) => {
     const len = ((end - start) * (p.length + 1)) / total;
-    const w = { text: p, start: t, end: t + len };
+    const w = { text: p, start: t, end: t + len, phrase: { id, start, end } };
     t += len;
     return w;
   });
@@ -100,8 +129,12 @@ function plausible(words: OutWord[], dur: number): boolean {
 async function run(id: number, audio: Float32Array, language: string, model: string) {
   if (!asr) throw new Error('Model not loaded');
   const dur = audio.length / 16000;
+  realFrames = Math.ceil(audio.length / 320); // 16 kHz → 50 encoder frames per second
   const english = /\.en\b/.test(model);
-  const opts: Record<string, unknown> = { task: 'transcribe' };
+  // One decoding pass per clip (clips are ≤ 30 s). Without a token budget, Transformers.js keeps decoding
+  // into the silent padding after the clip, which is where Whisper invents words ("Thank you.").
+  // 440 + the 3–4 start tokens stays inside Whisper's 448-token limit.
+  const opts: Record<string, unknown> = { task: 'transcribe', max_new_tokens: 440 };
   if (!english && language && language !== 'auto') opts.language = language;
 
   let words: OutWord[] = [];
@@ -115,6 +148,8 @@ async function run(id: number, audio: Float32Array, language: string, model: str
         start: c.timestamp[0] ?? 0,
         end: c.timestamp[1] ?? Math.min(dur, (c.timestamp[0] ?? 0) + 0.3),
       }));
+      // Anything placed past the end of the clip came from the padding, not from speech.
+      words = words.filter((w) => w.start < dur - 0.02).map((w) => ({ ...w, end: Math.min(w.end, dur) }));
       if (!plausible(words, dur)) words = [];
     } catch (e) {
       // Model export lacks cross-attentions → no word timing. Use segment timing instead.
@@ -127,7 +162,7 @@ async function run(id: number, audio: Float32Array, language: string, model: str
     const out = await asr(audio, { ...opts, return_timestamps: true });
     text = out.text;
     const segs = out.chunks?.length ? out.chunks : [{ text: out.text, timestamp: [0, dur] as [number, number] }];
-    words = segs.flatMap((s) => distribute(s.text, s.timestamp[0] ?? 0, Math.min(dur, s.timestamp[1] ?? dur)));
+    words = segs.flatMap((s, k) => distribute(s.text, s.timestamp[0] ?? 0, Math.min(dur, s.timestamp[1] ?? dur), k));
   }
   post({ type: 'result', id, text, words });
 }

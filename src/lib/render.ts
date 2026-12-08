@@ -194,6 +194,31 @@ export function visibleCue(cues: Cue[], t: number): Cue | null {
   return found;
 }
 
+/**
+ * A key that is identical for any two moments at which `drawCue` paints exactly the same picture,
+ * or null while something is animating. Export uses it to draw each caption state once instead of
+ * once per frame. Every time-dependent branch of `drawCue` must be reflected here.
+ */
+export function captionFrameKey(cue: Cue, t: number, style: CaptionStyle): string | null {
+  const sinceIn = t - cue.start;
+  const untilOut = cue.end - t;
+  if (style.animation === 'pop' && sinceIn < 0.16) return null;
+  if (style.animation === 'fade' && (sinceIn < 0.15 || untilOut < 0.1)) return null;
+  if (style.animation === 'rise' && sinceIn < 0.2) return null;
+  const active = activeWordIndex(cue, t);
+  if (active >= 0 && style.highlight !== 'none') {
+    const w = cue.words[active];
+    const dt = t - w.start;
+    // Karaoke fill sweeps across the active word until it ends.
+    if (style.highlight === 'karaoke' && dt < Math.max(0.05, w.end - w.start)) return null;
+    // Active-word pop (scale up, then settle).
+    if (style.animation === 'pop' && (style.highlight === 'color' || style.highlight === 'box') && dt < 0.24) return null;
+  }
+  // Reveal fades each word in as it starts (any word, in case edits left starts out of order).
+  if (style.highlight === 'reveal') for (const w of cue.words) if (w.start <= t + 1e-4 && t - w.start < 0.16) return null;
+  return `${cue.id}:${active}`;
+}
+
 export function drawCaptions(ctx: Ctx, W: number, H: number, t: number, cues: Cue[], style: CaptionStyle) {
   const cue = visibleCue(cues, t);
   if (!cue || !cue.words.length) return;

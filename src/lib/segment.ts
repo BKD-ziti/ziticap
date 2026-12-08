@@ -45,14 +45,20 @@ export function normalizeWords(raw: TranscriptWord[], duration?: number): Word[]
     if (duration && end > duration) end = Math.max(start + 0.05, duration);
     words.push({ id: uid(), text, start, end });
   }
-  // Whisper sometimes gives a word a huge span before a pause; cap it so highlights stay honest.
+  // Speech models sometimes stretch a word across a pause; shorten it from the side the pause is on.
+  // (Audio-aware timing in timing.ts normally fixes this first; this is the fallback without audio.)
+  // Before a pause it's the end that runs late: the word was said on time, so the start stays put.
+  // Only a word that runs straight into the next one, with the pause in front of it, loses its start.
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
     const maxLen = Math.max(0.6, w.text.length * 0.12);
-    if (w.end - w.start > maxLen + 1.2) {
-      const next = words[i + 1];
-      if (!next || next.start - w.end > -0.01) w.start = Math.max(w.start, w.end - maxLen);
-    }
+    if (w.end - w.start <= maxLen + 1.2) continue;
+    const prev = words[i - 1];
+    const next = words[i + 1];
+    const pauseBefore = !prev || w.start - prev.end > 0.3;
+    const pauseAfter = !next || next.start - w.end > 0.3;
+    if (pauseBefore && !pauseAfter) w.start = w.end - maxLen;
+    else w.end = w.start + maxLen;
   }
   return words;
 }

@@ -34,13 +34,14 @@ import {
   type VideoCodec,
 } from 'mediabunny';
 import { openInput } from './media';
-import { captionRect, drawCaptions, visibleCue } from './render';
-import { YuvCompositor, compositeSupported } from './composite';
+import { captionFrameKey, captionRect, drawCaptions, drawCue, visibleCue } from './render';
+import { YuvCompositor, compositeSupported, type Overlay } from './composite';
 import { ensureFont } from './fonts';
 import { Yuv420Converter } from './yuv';
 import { YuvScaler, scalerSupported, targetSize, type OutputResolution } from './scale';
 import { OpaqueFrameReader, likelyHighBitDepth } from './opaque';
 import type { CaptionStyle, Cue, MediaInfo } from './types';
+import { isPhoneOrTablet, updateInflight } from './device';
 
 export type ExportQuality = 'match' | 'high' | 'smaller';
 
@@ -76,11 +77,20 @@ export function webCodecsSupported(): boolean {
 type TargetInfo = { target: Target; streaming: boolean; kind: string; finish: (name: string, mime: string) => Promise<File> };
 
 /**
+ * Bytes the muxer gathers before each disk write. Small enough that phones never hold much of the
+ * file in memory, large enough that writes stay efficient.
+ */
+const WRITE_CHUNK = 4 * 2 ** 20;
+
+/**
  * Where the exported file is written. Disk-backed (OPFS) output keeps memory flat on phones,
  * even for long 4K videos:
- *  1. FileSystemWritableFileStream — Chrome/Edge/Android, Firefox, Safari 26+.
- *  2. A worker with a sync access handle — Safari/iOS 15.2–18.
- *  3. In memory — last resort.
+ *  1. A worker with a sync access handle — Safari/iOS 15.2+, Chrome/Android 102+, Firefox 111+.
+ *     Bytes go straight into the file. (Measured in Chrome: the stream writer below keeps every chunk
+ *     alive as a blob in the browser process until garbage collection runs, ~400 MB for a 4-minute
+ *     1080p export; this path holds one 4 MB chunk.)
+ *  2. FileSystemWritableFileStream — where workers can't open a sync handle.
+ *  3. In memory — last resort, only for exports small enough to fit (see exportOnce).
  */
 async function makeTarget(ext: string): Promise<TargetInfo> {
   let root: FileSystemDirectoryHandle | null = null;
@@ -100,22 +110,18 @@ async function makeTarget(ext: string): Promise<TargetInfo> {
   };
 
   if (root) {
+    let worker: Worker | null = null;
     try {
-      const handle = await root.getFileHandle(name, { create: true });
-      const createWritable = (handle as FileSystemFileHandle & { createWritable?: () => Promise<FileSystemWritableFileStream> }).createWritable;
-      if (typeof createWritable !== 'function') throw new Error('no createWritable');
-      const writable = await createWritable.call(handle);
-      return { target: new StreamTarget(writable as unknown as WritableStream, { chunked: true }), streaming: true, kind: 'opfs', finish: fromDisk(handle) };
-    } catch {
-      /* try the worker path */
-    }
-    try {
-      const worker = new Worker(new URL('./opfs.worker.ts', import.meta.url), { type: 'module' });
+      const w = new Worker(new URL('./opfs.worker.ts', import.meta.url), { type: 'module' });
+      worker = w;
       const call = (msg: unknown, transfer: Transferable[] = []) =>
         new Promise<void>((resolve, reject) => {
-          worker.onmessage = (e) => (e.data?.ok ? resolve() : reject(new Error(e.data?.error ?? 'write failed')));
-          worker.onerror = (e) => reject(new Error(e.message));
-          worker.postMessage(msg, transfer);
+          w.onmessage = (e) => (e.data?.ok ? resolve() : reject(new Error(e.data?.error ?? 'write failed')));
+          w.onerror = (e) => {
+            e.preventDefault?.();
+            reject(new Error(e.message || 'storage worker failed'));
+          };
+          w.postMessage(msg, transfer);
         });
       await call({ type: 'open', name });
       const writable = new WritableStream<{ type: 'write'; data: Uint8Array; position: number }>({
@@ -125,18 +131,48 @@ async function makeTarget(ext: string): Promise<TargetInfo> {
         },
         close: async () => {
           await call({ type: 'close' });
-          worker.terminate();
+          w.terminate();
         },
-        abort: () => worker.terminate(),
+        abort: () => w.terminate(),
       });
       const handle = await root.getFileHandle(name);
-      return { target: new StreamTarget(writable, { chunked: true }), streaming: true, kind: 'opfs-worker', finish: fromDisk(handle) };
+      return { target: new StreamTarget(writable, { chunked: true, chunkSize: WRITE_CHUNK }), streaming: true, kind: 'opfs-worker', finish: fromDisk(handle) };
+    } catch (e) {
+      worker?.terminate();
+      console.info('[ziticap] sync-handle writer unavailable, trying the stream writer:', (e as Error)?.message ?? e);
+    }
+    try {
+      const handle = await root.getFileHandle(name, { create: true });
+      const createWritable = (handle as FileSystemFileHandle & { createWritable?: () => Promise<FileSystemWritableFileStream> }).createWritable;
+      if (typeof createWritable !== 'function') throw new Error('no createWritable');
+      const writable = await createWritable.call(handle);
+      return { target: new StreamTarget(writable as unknown as WritableStream, { chunked: true, chunkSize: WRITE_CHUNK }), streaming: true, kind: 'opfs', finish: fromDisk(handle) };
     } catch {
       /* fall back to memory */
     }
   }
   const target = new BufferTarget();
   return { target, streaming: false, kind: 'memory', finish: async (fileName, mime) => new File([target.buffer!], fileName, { type: mime }) };
+}
+
+/** Rough size of the finished file, for storage and memory checks. */
+function estimateBytes(media: MediaInfo, videoBitrate: number | null): number {
+  const v = videoBitrate ?? media.videoBitrate ?? 8e6;
+  const a = media.hasAudio ? 320e3 : 0;
+  return ((v + a) * Math.max(1, media.duration)) / 8;
+}
+
+const mb = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.ceil(b / 1e6)} MB`);
+
+/** Free on-device storage the browser will give us, or null when it won't say. */
+async function freeStorage(): Promise<number | null> {
+  try {
+    const e = await navigator.storage?.estimate?.();
+    if (e && typeof e.quota === 'number' && typeof e.usage === 'number') return e.quota - e.usage;
+  } catch {
+    /* unknown */
+  }
+  return null;
 }
 
 function pickContainer(media: MediaInfo): { kind: 'mp4' | 'webm'; ext: string; mime: string } {
@@ -171,6 +207,31 @@ function targetBitrate(media: MediaInfo, codec: VideoCodec, q: ExportQuality, W:
   return Math.round(Math.min(150e6, Math.max(want, floor)));
 }
 
+/**
+ * Progress at most ~4 times a second (the UI re-renders on each call; per-frame updates waste
+ * battery on phones), plus a crash breadcrumb so a reload can say how far the export got.
+ */
+function progressReporter(onProgress: ExportOptions['onProgress'], start: number) {
+  let last = 0;
+  return (p: number) => {
+    const now = performance.now();
+    if (now - last < 250 && p < 0.999) return;
+    last = now;
+    p = Math.min(0.999, Math.max(0, p));
+    onProgress(p, p > 0.03 ? ((now - start) / 1000 / p) * (1 - p) : null);
+    updateInflight({ progress: Math.round(p * 100) });
+  };
+}
+
+/** Last export's path and timing, shown in Settings → Diagnostics. */
+function rememberExport(info: Record<string, unknown>) {
+  try {
+    localStorage.setItem('ziticap:lastexport', JSON.stringify({ ...info, at: new Date().toISOString() }));
+  } catch {
+    /* ignore */
+  }
+}
+
 export async function exportVideo(file: File, media: MediaInfo, cues: Cue[], style: CaptionStyle, opts: ExportOptions): Promise<ExportResult> {
   const forced = opts.forceRgb ? 'canvas' : opts.pipeline && opts.pipeline !== 'auto' ? opts.pipeline : null;
   let pipeline: ExportPipeline = forced ?? 'auto';
@@ -179,7 +240,11 @@ export async function exportVideo(file: File, media: MediaInfo, cues: Cue[], sty
     try {
       return await exportOnce(file, media, cues, style, { ...opts, pipeline }, used);
     } catch (e) {
-      if ((e as Error).name === 'AbortError' || opts.signal.aborted || forced) throw e;
+      if ((e as Error).name === 'AbortError' || opts.signal.aborted) throw e;
+      // A full disk fails every path the same way: say so instead of retrying.
+      if ((e as Error)?.name === 'QuotaExceededError' || /quota|no space|device may be full|storage.*full/i.test((e as Error)?.message ?? ''))
+        throw new Error('This device ran out of storage while saving the export. Free up some space and try again.');
+      if (forced) throw e;
       // Something on this device didn't like that path: step down to the next one that keeps colours
       // (direct → GPU read), and only then to the canvas path.
       const next: ExportPipeline | null = used.path === 'direct' ? 'gpu' : used.path === 'gpu' ? 'canvas' : null;
@@ -325,6 +390,19 @@ async function exportOnce(
       );
     if (media.videoCodec && codec !== media.videoCodec) notes.push(`Re-encoded as ${codec.toUpperCase()} (this browser can’t encode ${media.videoCodec.toUpperCase()}).`);
 
+    // Don't start what can't finish: check storage up front, and never build a long video in memory on a phone.
+    const estimate = estimateBytes(media, bitrate);
+    if (streaming) {
+      const free = await freeStorage();
+      if (free !== null && free < estimate * 1.1)
+        throw new Error(`Not enough free storage for this export (it needs about ${mb(estimate)}, ${mb(Math.max(0, free))} is available). Free up some space on this device and try again.`);
+    } else if (estimate > (isPhoneOrTablet() ? 200e6 : 1.5e9)) {
+      throw new Error(
+        `This browser won’t let ZitiCap write to on-device storage (Private Browsing does this), so this ${mb(estimate)} video would have to be built in memory, which would crash. Open ZitiCap in a regular (not private) tab and try again.`,
+      );
+    }
+    updateInflight({ stage: 'encode', path, target: targetKind, codec, size: `${W}x${H}`, estimate: mb(estimate) }, true);
+
     let shift: number | null = null;
     const timeOf = (s: VideoSample) => {
       if (shift === null) shift = firstTs > 0.1 && s.timestamp < firstTs - 0.05 ? firstTs : 0;
@@ -402,30 +480,50 @@ async function exportOnce(
       const start = performance.now();
       await output.start();
       const timing = { scale: 0, composite: 0, encode: 0, frames: 0 };
-      const videoTask = (async () => {
+      // Captions for one frame. Frames whose captions look the same share a key, so each caption state
+      // is drawn and read back once instead of on every frame.
+      const overlayAt = (t: number): Overlay | null => {
+        const cue = visibleCue(sorted, t);
+        if (!cue || !cue.words.length) return null;
+        return {
+          key: captionFrameKey(cue, t, style),
+          draw: (ctx) => {
+            drawCue(ctx, DW, DH, t, cue, style);
+            return captionRect(ctx, cue, style, DW, DH);
+          },
+        };
+      };
+      // Audio is copied in step with the video, about a second ahead. Letting it run free makes the
+      // reader race through the whole file while the video is still near the start, and the data
+      // between the two positions piles up in memory (measured: +280 MB on a 4-minute 1080p export).
+      const AUDIO_LEAD = 1;
+      let audioUntil = -Infinity;
+      const report = progressReporter(opts.onProgress, start);
+      try {
         const sink = new VideoSampleSink(vTrack);
         for await (const sample of sink.samples()) {
           try {
-            if (canceled) throw new DOMException('Canceled', 'AbortError');
+            if (canceled || opts.signal.aborted) throw new DOMException('Canceled', 'AbortError');
             if (sample.timestamp + sample.duration <= trimStart) continue;
+            const outT = sample.timestamp - trimStart;
+            if (outT >= audioUntil) {
+              audioUntil = outT + AUDIO_LEAD;
+              await conversion.execute({ until: audioUntil });
+            }
             const t = timeOf(sample);
-            const draw = (ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D) => {
-              const cue = visibleCue(sorted, t);
-              if (!cue) return null;
-              drawCaptions(ctx, DW, DH, t, sorted, style);
-              return captionRect(ctx, cue, style, DW, DH);
-            };
             let frame: VideoFrame | null;
             if (reader) {
               const t0 = performance.now();
               const buf = await reader.scale(sample);
               const t1 = performance.now();
-              frame = comp.frameFromBuffer(buf, reader.layout, sample.microsecondTimestamp, sample.microsecondDuration, DW, DH, draw);
+              frame = comp.frameFromBuffer(buf, reader.layout, sample.microsecondTimestamp, sample.microsecondDuration, DW, DH, overlayAt(t));
               timing.scale += t1 - t0;
               timing.composite += performance.now() - t1;
             } else {
-              frame = await comp.composite(sample, DW, DH, draw);
+              const t1 = performance.now();
+              frame = await comp.composite(sample, DW, DH, overlayAt(t));
               if (!frame && (trimStart !== 0 || !sameTags(sample.colorSpace as VideoColorSpaceInit))) frame = await comp.copyFrame(sample);
+              timing.composite += performance.now() - t1;
             }
             const te = performance.now();
             if (frame) {
@@ -435,26 +533,24 @@ async function exportOnce(
             } else await vSource.add(sample);
             timing.encode += performance.now() - te;
             timing.frames++;
-            const p = Math.min(0.999, (sample.timestamp - trimStart) / Math.max(0.001, media.duration));
-            opts.onProgress(p, p > 0.03 ? ((performance.now() - start) / 1000 / p) * (1 - p) : null);
+            report(outT / Math.max(0.001, media.duration));
           } finally {
             sample.close();
           }
         }
         vSource.close();
-      })();
-      try {
-        await Promise.all([videoTask, conversion.execute()]);
+        await conversion.execute(); // the rest of the audio
       } catch (e) {
         canceled = true;
         void conversion.cancel();
-        throw canceled && opts.signal.aborted ? new DOMException('Canceled', 'AbortError') : e;
+        throw opts.signal.aborted ? new DOMException('Canceled', 'AbortError') : e;
       } finally {
         opts.signal.removeEventListener('abort', onAbort);
       }
       await output.finalize();
       const per = (v: number) => (v / Math.max(1, timing.frames)).toFixed(1);
       console.info(`[ziticap] ${timing.frames} frames · per frame: scale ${per(timing.scale)} ms, captions ${per(timing.composite)} ms, encode wait ${per(timing.encode)} ms`);
+      rememberExport({ path, target: targetKind, codec, size: `${W}x${H}`, frames: timing.frames, seconds: Math.round((performance.now() - start) / 1000) });
       const name = `${baseName}-captioned.${cont.ext}`;
       return { file: await finish(name, cont.mime), codec, width: DW, height: DH, bitrate, notes };
     } else {
@@ -513,7 +609,8 @@ async function exportOnce(
       throw new Error('This browser can’t carry over the audio of this file, so the export was stopped (no silent videos!). Try Chrome or update iOS.');
     }
     const start = performance.now();
-    conversion.onProgress = (p) => opts.onProgress(p, p > 0.03 ? ((performance.now() - start) / 1000 / p) * (1 - p) : null);
+    const report = progressReporter(opts.onProgress, start);
+    conversion.onProgress = (p) => report(p);
     const onAbort = () => void conversion.cancel();
     opts.signal.addEventListener('abort', onAbort);
     await conversion.execute();

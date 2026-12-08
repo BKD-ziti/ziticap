@@ -1,5 +1,6 @@
 import { SAMPLE_RATE, encodeWav, rms, silenceChunks } from './audio';
 import type { TranscriptWord } from './types';
+import type { TimedWord } from './timing';
 import { vocabularyHint } from './vocab';
 import { deviceMemoryGB, isIOS, isPhoneOrTablet, updateInflight } from './device';
 
@@ -67,12 +68,13 @@ export interface TranscribeRequest {
   apiKey?: string;
   onProgress: (p: TranscribeProgress) => void;
   /** Called with newly recognised words as each chunk finishes, so captions appear live. */
-  onWords: (words: TranscriptWord[]) => void;
+  onWords: (words: TimedWord[]) => void;
   signal: AbortSignal;
 }
 
 let worker: Worker | null = null;
 let seq = 0;
+let phraseSeq = 1e7;
 
 function getWorker(): Worker {
   if (!worker) worker = new Worker(new URL('./whisper.worker.ts', import.meta.url), { type: 'module' });
@@ -191,11 +193,11 @@ async function transcribeLocal(req: TranscribeRequest): Promise<void> {
   async function runChunk(c: { start: number; end: number }) {
     const audio = req.pcm.slice(c.start, c.end);
     const id = ++seq;
-    const res = await workerCall<{ words: TranscriptWord[] }>(
+    const res = await workerCall<{ words: TimedWord[] }>(
       { type: 'run', id, audio, language: req.language, model: req.model },
       [audio.buffer],
       () => {},
-      (e) => (e.type === 'result' && e.id === id ? { words: e.words as TranscriptWord[] } : undefined),
+      (e) => (e.type === 'result' && e.id === id ? { words: e.words as TimedWord[] } : undefined),
       req.signal,
     );
     const offset = c.start / SAMPLE_RATE;
@@ -206,6 +208,7 @@ async function transcribeLocal(req: TranscribeRequest): Promise<void> {
         text: w.text,
         start: Math.min(chunkEnd, w.start + offset),
         end: Math.min(chunkEnd, w.end + offset),
+        ...(w.phrase ? { phrase: { id: id * 1000 + w.phrase.id, start: w.phrase.start + offset, end: Math.min(chunkEnd, w.phrase.end + offset) } } : {}),
       })),
     );
   }
@@ -305,17 +308,19 @@ async function transcribeCloud(req: TranscribeRequest): Promise<void> {
     const json = await res.json();
     const offset = c.start / SAMPLE_RATE;
     const segText = (json.segments ?? []).map((s: { text: string }) => s.text).join(' ') || json.text || '';
-    let words: TranscriptWord[];
+    let words: TimedWord[];
     if (Array.isArray(json.words) && json.words.length) words = punctuate(json.words, segText);
     else {
+      // Phrase timing only: spread evenly for now; the page re-spreads them over the actual speech.
       words = (json.segments ?? []).flatMap((s: { text: string; start: number; end: number }) => {
         const parts = s.text.trim().split(/\s+/);
         const step = (s.end - s.start) / Math.max(1, parts.length);
-        return parts.map((t, k) => ({ text: t, start: s.start + k * step, end: s.start + (k + 1) * step }));
+        const phrase = { id: ++phraseSeq, start: s.start + offset, end: s.end + offset };
+        return parts.map((t, k) => ({ text: t, start: s.start + k * step, end: s.start + (k + 1) * step, phrase }));
       });
     }
     found += words.length;
-    req.onWords(words.map((w) => ({ text: w.text, start: w.start + offset, end: w.end + offset })));
+    req.onWords(words.map((w) => ({ text: w.text, start: w.start + offset, end: w.end + offset, ...(w.phrase ? { phrase: w.phrase } : {}) })));
   }
 }
 
