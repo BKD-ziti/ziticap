@@ -253,6 +253,7 @@ input[type='color']::-webkit-color-swatch { border: 0; border-radius: 5px; }
 .choice b { display: block; font-size: 14px; }
 .choice span { font-size: 13px; color: var(--muted); line-height: 1.4; }
 .result-video { width: 100%; max-height: 50dvh; border-radius: 12px; background: #000; }
+.result-watch { display: flex; align-items: center; justify-content: center; gap: 8px; aspect-ratio: 16 / 9; border: 0; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
 .spec { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
 .spec dt { color: var(--muted); }
 .spec dd { margin: 0; font-variant-numeric: tabular-nums; }

@@ -1,14 +1,43 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { downloadText, exportVideo, saveFile, webCodecsSupported, type ExportQuality, type ExportResult } from '../lib/exporter';
+import { downloadText, exportVideo, findSavedExport, rememberSavedExport, saveFile, webCodecsSupported, type ExportQuality, type ExportResult } from '../lib/exporter';
 import { toASS, toSRT, toTXT, toVTT } from '../lib/formats';
 import { formatBytes, formatTime } from '../lib/media';
 import { freeMemoryForExport, toastStore } from '../lib/session';
 import { editor, getVideo, setBusy, useStore } from '../lib/store';
-import { IDownload, IExport, IShare, ICheck } from './icons';
+import { IDownload, IExport, IPlay, IShare, ICheck } from './icons';
 import { targetSize, type OutputResolution } from '../lib/scale';
-import { clearInflight, markInflight } from '../lib/device';
+import { clearInflight, isIOS, markInflight } from '../lib/device';
 
 const isPhone = () => /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
+
+/** Above this, iPhone users are pointed to Download as the lighter way to save (see `share`). */
+const BIG_FILE = 300e6;
+
+/**
+ * The finished video. On phones the player isn't created until you tap to watch: Safari can pull a
+ * whole blob-backed video into memory, and some browsers load it even when told not to. It lets go
+ * of the file as soon as it's taken off screen (an export starting, or the share sheet opening).
+ */
+function ResultVideo({ url }: { url: string }) {
+  const [on, setOn] = useState(!isPhone());
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const v = ref.current;
+    return () => {
+      if (!v) return;
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+    };
+  }, [on]);
+  if (!on)
+    return (
+      <button class="result-video result-watch" onClick={() => setOn(true)}>
+        <IPlay size={22} /> Watch the export
+      </button>
+    );
+  return <video ref={ref} class="result-video" src={url} controls playsInline autoPlay={isPhone()} preload="metadata" />;
+}
 
 export function ExportPanel() {
   const project = useStore(editor, (s) => s.project);
@@ -19,11 +48,29 @@ export function ExportPanel() {
   const [progress, setProgress] = useState<{ p: number; eta: number | null } | null>(null);
   const [result, setResult] = useState<ExportResult | null>(null);
   const [resultUrl, setResultUrl] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [restored, setRestored] = useState(false);
   const abort = useRef<AbortController | null>(null);
 
   useEffect(() => () => {
     if (resultUrl) URL.revokeObjectURL(resultUrl);
   }, [resultUrl]);
+
+  // The last finished export is still on the device after a reload: offer it again.
+  const projectId = project?.id;
+  useEffect(() => {
+    if (!projectId || result) return;
+    let live = true;
+    void findSavedExport(projectId).then((r) => {
+      if (!live || !r || editor.get().busy) return;
+      setResult(r);
+      setRestored(true);
+      setResultUrl(URL.createObjectURL(r.file));
+    });
+    return () => {
+      live = false;
+    };
+  }, [projectId]);
 
   if (!project) return null;
   const m = project.media;
@@ -37,6 +84,7 @@ export function ExportPanel() {
     freeMemoryForExport();
     abort.current = new AbortController();
     setResult(null);
+    setRestored(false);
     if (resultUrl) URL.revokeObjectURL(resultUrl);
     setResultUrl(null);
     setProgress({ p: 0, eta: null });
@@ -51,6 +99,7 @@ export function ExportPanel() {
       });
       setResult(res);
       setResultUrl(URL.createObjectURL(res.file));
+      rememberSavedExport(res, project.id);
       toastStore.show('Export ready.');
     } catch (e) {
       if ((e as Error).name === 'AbortError') toastStore.show('Export canceled.');
@@ -63,6 +112,27 @@ export function ExportPanel() {
       setProgress(null);
       setBusy(null);
       abort.current = null;
+    }
+  };
+
+  /**
+   * Save / Share. Safari copies the whole video into the page's memory to hand it to the share
+   * sheet, so both video players let go of their files first. If the page still runs out of memory,
+   * the export stays on the device and is offered again after the reload (with Download suggested).
+   */
+  const share = async (res: ExportResult) => {
+    if (editor.get().busy) return;
+    setSaving(true);
+    setBusy({ kind: 'save', progress: 0, label: 'Opening the share sheet…' });
+    markInflight('save', { size: res.file.size });
+    try {
+      // Give the players a moment to unload; well inside the window in which the tap still counts.
+      await new Promise((r) => setTimeout(r, 150));
+      await saveFile(res.file, true);
+    } finally {
+      clearInflight();
+      setBusy(null);
+      setSaving(false);
     }
   };
 
@@ -177,7 +247,8 @@ export function ExportPanel() {
             <ICheck size={18} style={{ color: 'var(--basil)' }} />
             <b class="grow">{result.file.name}</b>
           </div>
-          <video class="result-video" src={resultUrl} controls playsInline />
+          {restored && <span class="tiny muted">From your last export. If you’ve changed the captions since, export again.</span>}
+          {!saving && <ResultVideo key={resultUrl} url={resultUrl} />}
           <dl class="spec">
             <dt>Output</dt>
             <dd>
@@ -192,15 +263,20 @@ export function ExportPanel() {
           ))}
           <div class="row wrap">
             {isPhone() && 'canShare' in navigator && (
-              <button class="btn primary grow" onClick={() => saveFile(result.file, true)}>
+              <button class="btn primary grow" disabled={!!busy} onClick={() => share(result)}>
                 <IShare size={18} /> Save / Share
               </button>
             )}
-            <button class={`btn grow${isPhone() ? '' : ' primary'}`} onClick={() => saveFile(result.file, false)}>
+            <button class={`btn grow${isPhone() ? '' : ' primary'}`} disabled={saving} onClick={() => saveFile(result.file, false)}>
               <IDownload size={18} /> Download
             </button>
           </div>
           {isPhone() && <span class="tiny faint">On iPhone, “Save / Share” → “Save Video” puts it straight in Photos.</span>}
+          {isIOS() && result.file.size > BIG_FILE && (
+            <span class="tiny faint">
+              Big file: if Save / Share closes the page, tap Download instead. It goes to the Files app without loading the whole video into memory; then in Files, tap Share → Save Video.
+            </span>
+          )}
         </div>
       )}
 

@@ -32,6 +32,7 @@ Built on WebCodecs (via [Mediabunny](https://mediabunny.dev)), with no ffmpeg.wa
 - A caption is drawn and read back once while it sits still, not on every frame.
 - Before exporting, ZitiCap closes the speech model's worker and pauses the preview player, so their memory goes to the export.
 - It checks free storage first and says so plainly if there isn't room, or if the browser blocks on-device storage (Private Browsing), instead of crashing halfway through.
+- Saving is careful too. Safari copies the whole video into the page's memory to hand it to the share sheet, so both video players let go of their files first, and the finished video isn't loaded into a player until you tap to watch it. The export stays on the device until the next one, so if the page ever reloads before you've saved it, reopen the project and it's still there, with Download (to the Files app, no copy in memory) as the lighter way out.
 
 On a 4-minute 1080p phone video, peak browser memory dropped from about 850 MB to about 500 MB, at the same speed, with pixel-identical output.
 
@@ -59,7 +60,7 @@ Caption pacing follows broadcast/streaming guidance for the "Subtitle standard" 
 
 | Device | How |
 |---|---|
-| **iPhone / iPad** | Open the link in Safari (iOS 17+; iOS 26 recommended) → Share → **Add to Home Screen**. When picking a video, tap **Options → Current** so iOS gives you the original file, not a compressed copy. After export, **Save / Share → Save Video** puts it in Photos. For long videos, close the camera and other tabs before exporting, and use a regular tab (Private Browsing can't write to on-device storage). |
+| **iPhone / iPad** | Open the link in Safari (iOS 17+; iOS 26 recommended) → Share → **Add to Home Screen**. When picking a video, tap **Options → Current** so iOS gives you the original file, not a compressed copy. After export, **Save / Share → Save Video** puts it in Photos. For long videos, close the camera and other tabs before exporting, and use a regular tab (Private Browsing can't write to on-device storage). If Save / Share ever closes the page on a very long video, reopen the project: the export is still there. Tap **Download** (it goes to Files), then in Files tap Share → **Save Video**. |
 | **Android** | Open the link in Chrome → ⋮ → **Install app** (or Add to Home screen). Exports save to Downloads or share straight to apps. |
 | **Mac / PC** | Chrome, Edge, Safari or Firefox. Drag a video onto the page. Keyboard: Space/K play, J/L ±2 s, ←/→ ±1 s, `,`/`.` frame step, `[`/`]` set caption in/out, S split, M merge, ⌘/Ctrl+Z undo. |
 

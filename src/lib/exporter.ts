@@ -68,13 +68,15 @@ export interface ExportResult {
   height: number;
   bitrate: number | null;
   notes: string[];
+  /** Name of the file in on-device storage (OPFS) when the export was written there. */
+  stored?: string | null;
 }
 
 export function webCodecsSupported(): boolean {
   return typeof VideoEncoder !== 'undefined' && typeof VideoDecoder !== 'undefined';
 }
 
-type TargetInfo = { target: Target; streaming: boolean; kind: string; finish: (name: string, mime: string) => Promise<File> };
+type TargetInfo = { target: Target; streaming: boolean; kind: string; stored: string | null; finish: (name: string, mime: string) => Promise<File> };
 
 /**
  * Bytes the muxer gathers before each disk write. Small enough that phones never hold much of the
@@ -101,6 +103,7 @@ async function makeTarget(ext: string): Promise<TargetInfo> {
     for await (const [n] of (root as unknown as { entries(): AsyncIterable<[string, FileSystemHandle]> }).entries()) {
       if (n.startsWith('ziticap-export-')) await root.removeEntry(n).catch(() => {});
     }
+    forgetSavedExport();
   } catch {
     root = null;
   }
@@ -136,7 +139,7 @@ async function makeTarget(ext: string): Promise<TargetInfo> {
         abort: () => w.terminate(),
       });
       const handle = await root.getFileHandle(name);
-      return { target: new StreamTarget(writable, { chunked: true, chunkSize: WRITE_CHUNK }), streaming: true, kind: 'opfs-worker', finish: fromDisk(handle) };
+      return { target: new StreamTarget(writable, { chunked: true, chunkSize: WRITE_CHUNK }), streaming: true, kind: 'opfs-worker', stored: name, finish: fromDisk(handle) };
     } catch (e) {
       worker?.terminate();
       console.info('[ziticap] sync-handle writer unavailable, trying the stream writer:', (e as Error)?.message ?? e);
@@ -146,13 +149,13 @@ async function makeTarget(ext: string): Promise<TargetInfo> {
       const createWritable = (handle as FileSystemFileHandle & { createWritable?: () => Promise<FileSystemWritableFileStream> }).createWritable;
       if (typeof createWritable !== 'function') throw new Error('no createWritable');
       const writable = await createWritable.call(handle);
-      return { target: new StreamTarget(writable as unknown as WritableStream, { chunked: true, chunkSize: WRITE_CHUNK }), streaming: true, kind: 'opfs', finish: fromDisk(handle) };
+      return { target: new StreamTarget(writable as unknown as WritableStream, { chunked: true, chunkSize: WRITE_CHUNK }), streaming: true, kind: 'opfs', stored: name, finish: fromDisk(handle) };
     } catch {
       /* fall back to memory */
     }
   }
   const target = new BufferTarget();
-  return { target, streaming: false, kind: 'memory', finish: async (fileName, mime) => new File([target.buffer!], fileName, { type: mime }) };
+  return { target, streaming: false, kind: 'memory', stored: null, finish: async (fileName, mime) => new File([target.buffer!], fileName, { type: mime }) };
 }
 
 /** Rough size of the finished file, for storage and memory checks. */
@@ -268,7 +271,7 @@ async function exportOnce(
 ): Promise<ExportResult> {
   if (!webCodecsSupported()) throw new Error('This browser can’t encode video. Use a current Chrome, Edge, Safari (iOS 17+), or Firefox.');
   const cont = pickContainer(media);
-  const { target, streaming, finish, kind: targetKind } = await makeTarget(cont.ext);
+  const { target, streaming, finish, stored, kind: targetKind } = await makeTarget(cont.ext);
   console.info(`[ziticap] writing export to ${targetKind}`);
   const output = new Output({ format: makeFormat(cont.kind, streaming), target });
   const input = openInput(file);
@@ -552,7 +555,7 @@ async function exportOnce(
       console.info(`[ziticap] ${timing.frames} frames · per frame: scale ${per(timing.scale)} ms, captions ${per(timing.composite)} ms, encode wait ${per(timing.encode)} ms`);
       rememberExport({ path, target: targetKind, codec, size: `${W}x${H}`, frames: timing.frames, seconds: Math.round((performance.now() - start) / 1000) });
       const name = `${baseName}-captioned.${cont.ext}`;
-      return { file: await finish(name, cont.mime), codec, width: DW, height: DH, bitrate, notes };
+      return { file: await finish(name, cont.mime), codec, width: DW, height: DH, bitrate, notes, stored };
     } else {
       // Canvas fallback: draw the frame on a canvas, then convert on the GPU using the source's matrix and range.
       // The browser colour-manages canvas drawing, so this is only used when the direct and GPU paths can't run.
@@ -616,7 +619,7 @@ async function exportOnce(
     await conversion.execute();
     opts.signal.removeEventListener('abort', onAbort);
     const name = `${baseName}-captioned.${cont.ext}`;
-    return { file: await finish(name, cont.mime), codec, width: DW, height: DH, bitrate, notes };
+    return { file: await finish(name, cont.mime), codec, width: DW, height: DH, bitrate, notes, stored };
     }
   } catch (e) {
     if (output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
@@ -626,6 +629,46 @@ async function exportOnce(
     input.dispose();
     gpuReaderToDispose?.dispose();
     wakeLock?.release().catch(() => {});
+  }
+}
+
+// ---------------- the finished export survives a reload ----------------
+// The export is a file in on-device storage until the next export replaces it. If the page reloads
+// before it's saved (a phone running out of memory in the share sheet, switching apps for too
+// long), the same file is offered again instead of the work being lost.
+
+const SAVED_KEY = 'ziticap:savedexport';
+type SavedExport = { stored: string; name: string; type: string; size: number; codec: string; width: number; height: number; bitrate: number | null; projectId: string };
+
+export function rememberSavedExport(res: ExportResult, projectId: string) {
+  if (!res.stored) return;
+  const s: SavedExport = { stored: res.stored, name: res.file.name, type: res.file.type, size: res.file.size, codec: res.codec, width: res.width, height: res.height, bitrate: res.bitrate, projectId };
+  try {
+    localStorage.setItem(SAVED_KEY, JSON.stringify(s));
+  } catch {
+    /* ignore */
+  }
+}
+
+function forgetSavedExport() {
+  try {
+    localStorage.removeItem(SAVED_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** This project's last finished export, if it's still in on-device storage. */
+export async function findSavedExport(projectId: string): Promise<ExportResult | null> {
+  try {
+    const s = JSON.parse(localStorage.getItem(SAVED_KEY) ?? 'null') as SavedExport | null;
+    if (!s || s.projectId !== projectId) return null;
+    const root = await navigator.storage.getDirectory();
+    const f = await (await root.getFileHandle(s.stored)).getFile();
+    if (f.size !== s.size) return null;
+    return { file: new File([f], s.name, { type: s.type }), codec: s.codec, width: s.width, height: s.height, bitrate: s.bitrate, notes: [], stored: s.stored };
+  } catch {
+    return null;
   }
 }
 

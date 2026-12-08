@@ -50,7 +50,7 @@ export interface EditorState {
   url: string | null;
   peaks: Float32Array | null;
   selectedId: string | null;
-  busy: null | { kind: 'transcribe' | 'export' | 'audio'; progress: number; label: string };
+  busy: null | { kind: 'transcribe' | 'export' | 'audio' | 'save'; progress: number; label: string };
   past: Cue[][];
   future: Cue[][];
 }
