@@ -12,8 +12,10 @@ export function Preview() {
   const media = useStore(editor, (s) => s.project?.media ?? null);
   const cues = useStore(editor, (s) => s.project?.cues ?? null);
   const style = useStore(editor, (s) => s.project?.style ?? null);
-  // While exporting, the preview lets go of the video so the phone's memory goes to the export.
-  const exporting = useStore(editor, (s) => s.busy?.kind === 'export');
+  // While exporting (and while handing the finished video to the share sheet), the preview lets go
+  // of the video so the phone's memory goes to that instead.
+  const holdKind = useStore(editor, (s) => (s.busy?.kind === 'export' || s.busy?.kind === 'save' ? s.busy.kind : null));
+  const exporting = holdKind !== null;
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -175,7 +177,11 @@ export function Preview() {
       >
         {url && !exporting && <video ref={videoRef} src={url} playsInline preload="auto" />}
         <canvas ref={canvasRef} aria-label="Caption preview" />
-        {exporting && <div class="preview-note">Preview paused while exporting, so all of the device’s memory goes to your video.</div>}
+        {exporting && (
+          <div class="preview-note">
+            {holdKind === 'save' ? 'Preview paused while your video is saved.' : 'Preview paused while exporting, so all of the device’s memory goes to your video.'}
+          </div>
+        )}
         <div class="drag-hint">Position {Math.round((style?.positionY ?? 0) * 100)}%</div>
       </div>
     </div>

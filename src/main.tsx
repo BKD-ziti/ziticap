@@ -40,6 +40,9 @@ if (crashed?.kind === 'audio') {
     crashed.resolution && crashed.resolution !== 'original'
       ? `The ${String(crashed.resolution).toUpperCase()} export ran out of memory on this device${at}. Try “Original” resolution.`
       : `The export ran out of memory on this device${at}. Your captions are saved. Close other apps (especially the camera and other browser tabs) and export again — ZitiCap now frees its speech model and preview before exporting.`;
+} else if (crashed?.kind === 'save') {
+  notice =
+    'The page closed while handing your video to the share sheet (the phone ran out of memory). Your export is still on this device: open Export and tap Download. It goes to the Files app without loading the whole video into memory; then in Files, tap Share → Save Video.';
 }
 
 render(<App />, document.getElementById('app')!);
