@@ -141,6 +141,19 @@ export interface Rect {
   h: number;
 }
 
+type Ctx2D = OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
+
+/**
+ * What to burn into one frame. `draw` paints captions in display space and returns their bounds.
+ * `key` identifies the picture: frames with the same non-null key look identical, so the overlay is
+ * drawn and read back once and reused (captions change a few times a second, frames 30–60 times).
+ * A null key means "animating": always redraw.
+ */
+export interface Overlay {
+  key: string | null;
+  draw: (ctx: Ctx2D) => Rect | null;
+}
+
 /**
  * Renders captions into coded (pre-rotation) space and blends them into a frame's planes.
  * `drawOverlay` draws captions in *display* space; we map it to coded space for the
@@ -153,6 +166,8 @@ export class YuvCompositor {
   private fmt: Fmt;
   private format: string;
   private dirty: Rect | null = null;
+  private cached: { img: Uint8ClampedArray; rect: Rect } | null = null;
+  private cachedKey: string | null = null;
   private buf: Uint8Array<ArrayBuffer> | null = null;
   private out8: Uint8Array<ArrayBuffer> | null = null;
   readonly downconvert: boolean;
@@ -206,27 +221,45 @@ export class YuvCompositor {
   }
 
   /**
-   * Composite captions into `sample`. `draw` paints captions in display space (W×H) and
-   * returns their display-space bounds, or null when nothing is on screen.
+   * Bring the overlay up to date for this frame and return the caption pixels (RGBA, coded space)
+   * with their rectangle, or null when nothing is on screen. When the frame looks like the previous
+   * one (same key), the cached pixels are reused: no redraw, no readback, no garbage.
    */
-  async composite(sample: VideoSample, W: number, H: number, draw: (ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D) => Rect | null): Promise<VideoFrame | null> {
+  private overlayFor(ov: Overlay | null, W: number, H: number): { img: Uint8ClampedArray; rect: Rect } | null {
+    if (ov && ov.key !== null && ov.key === this.cachedKey) return this.cached;
     const c = this.octx;
     if (this.dirty) {
       c.setTransform(1, 0, 0, 1, 0, 0);
       c.clearRect(this.dirty.x, this.dirty.y, this.dirty.w, this.dirty.h);
       this.dirty = null;
     }
+    this.cached = null;
+    this.cachedKey = null;
+    if (!ov) return null;
     this.setDisplayTransform();
-    const bounds = draw(c);
+    const bounds = ov.draw(c);
     c.setTransform(1, 0, 0, 1, 0, 0);
     const rect = bounds ? this.toCoded(bounds, W, H) : null;
-    if (rect && rect.w > 0 && rect.h > 0) this.dirty = rect;
-    if (!this.dirty && !this.downconvert) return null; // nothing to change → caller passes the frame through
+    if (rect && rect.w > 0 && rect.h > 0) {
+      this.dirty = rect;
+      this.cached = { img: c.getImageData(rect.x, rect.y, rect.w, rect.h).data, rect };
+    }
+    this.cachedKey = ov.key;
+    return this.cached;
+  }
+
+  /**
+   * Composite captions into `sample`. Returns a new frame, or null when nothing on screen changes
+   * the picture (the caller then passes the decoded frame through untouched).
+   */
+  async composite(sample: VideoSample, W: number, H: number, ov: Overlay | null): Promise<VideoFrame | null> {
+    const overlay = this.overlayFor(ov, W, H);
+    if (!overlay && !this.downconvert) return null; // nothing to change → caller passes the frame through
 
     const size = sample.allocationSize();
     if (!this.buf || this.buf.byteLength !== size) this.buf = new Uint8Array(size);
     const layout = await sample.copyTo(this.buf);
-    if (this.dirty) this.blend(layout, this.dirty);
+    if (overlay) this.blend(layout, overlay.img, overlay.rect);
 
     const init = {
       timestamp: sample.microsecondTimestamp + this.timestampOffsetUs,
@@ -243,28 +276,10 @@ export class YuvCompositor {
    * Composite into an already-prepared I420 buffer (e.g. a frame the GPU scaler just resized
    * to 4K). This compositor must have been created with format 'I420' at the buffer's size.
    */
-  frameFromBuffer(
-    buf: Uint8Array<ArrayBuffer>,
-    layout: PlaneLayout[],
-    timestampUs: number,
-    durationUs: number,
-    W: number,
-    H: number,
-    draw: (ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D) => Rect | null,
-  ): VideoFrame {
-    const c = this.octx;
-    if (this.dirty) {
-      c.setTransform(1, 0, 0, 1, 0, 0);
-      c.clearRect(this.dirty.x, this.dirty.y, this.dirty.w, this.dirty.h);
-      this.dirty = null;
-    }
-    this.setDisplayTransform();
-    const bounds = draw(c);
-    c.setTransform(1, 0, 0, 1, 0, 0);
-    const rect = bounds ? this.toCoded(bounds, W, H) : null;
-    if (rect && rect.w > 0 && rect.h > 0) this.dirty = rect;
+  frameFromBuffer(buf: Uint8Array<ArrayBuffer>, layout: PlaneLayout[], timestampUs: number, durationUs: number, W: number, H: number, ov: Overlay | null): VideoFrame {
+    const overlay = this.overlayFor(ov, W, H);
     this.buf = buf;
-    if (this.dirty) this.blend(layout, this.dirty);
+    if (overlay) this.blend(layout, overlay.img, overlay.rect);
     return new VideoFrame(buf, {
       format: 'I420',
       codedWidth: this.cw,
@@ -292,8 +307,7 @@ export class YuvCompositor {
     return this.to8bit(layout, init);
   }
 
-  private blend(layout: PlaneLayout[], r: Rect) {
-    const img = this.octx.getImageData(r.x, r.y, r.w, r.h).data;
+  private blend(layout: PlaneLayout[], img: Uint8ClampedArray, r: Rect) {
     const { fmt, math } = this;
     const wide = fmt.bits > 8;
     const buf = this.buf!;

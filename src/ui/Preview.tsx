@@ -12,6 +12,8 @@ export function Preview() {
   const media = useStore(editor, (s) => s.project?.media ?? null);
   const cues = useStore(editor, (s) => s.project?.cues ?? null);
   const style = useStore(editor, (s) => s.project?.style ?? null);
+  // While exporting, the preview lets go of the video so the phone's memory goes to the export.
+  const exporting = useStore(editor, (s) => s.busy?.kind === 'export');
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -73,6 +75,12 @@ export function Preview() {
     const v = videoRef.current;
     if (!v) return;
     registerVideo(v);
+    // Coming back from an export (or reopening): return to where the playhead was.
+    const resumeAt = playhead.get();
+    const onMeta = () => {
+      if (resumeAt > 0 && Math.abs(v.currentTime - resumeAt) > 0.01) v.currentTime = Math.min(resumeAt, (v.duration || resumeAt) - 0.001);
+    };
+    v.addEventListener('loadedmetadata', onMeta, { once: true });
     let raf = 0;
     let vfc = 0;
     const hasVFC = 'requestVideoFrameCallback' in v;
@@ -107,9 +115,14 @@ export function Preview() {
       v.removeEventListener('seeked', onSeek);
       v.removeEventListener('seeking', onSeek);
       v.removeEventListener('loadeddata', onSeek);
+      v.removeEventListener('loadedmetadata', onMeta);
       registerVideo(null);
+      // Release the decoder and its buffers now rather than whenever garbage collection gets to it.
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
     };
-  }, [url]);
+  }, [url, exporting]);
 
   // Drag the caption to reposition it; tap elsewhere toggles playback.
   const drag = useRef<{ startY: number; startPos: number; moved: boolean; onCaption: boolean } | null>(null);
@@ -160,8 +173,9 @@ export function Preview() {
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
       >
-        {url && <video ref={videoRef} src={url} playsInline preload="auto" />}
+        {url && !exporting && <video ref={videoRef} src={url} playsInline preload="auto" />}
         <canvas ref={canvasRef} aria-label="Caption preview" />
+        {exporting && <div class="preview-note">Preview paused while exporting, so all of the device’s memory goes to your video.</div>}
         <div class="drag-hint">Position {Math.round((style?.positionY ?? 0) * 100)}%</div>
       </div>
     </div>

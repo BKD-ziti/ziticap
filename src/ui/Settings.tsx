@@ -194,7 +194,9 @@ function Diagnostics() {
   const nav = navigator as Navigator & { gpu?: unknown; deviceMemory?: number };
   let lastCrash = '';
   let lastAudio = '';
+  let lastExport = '';
   try {
+    lastExport = localStorage.getItem('ziticap:lastexport') ?? '';
     lastCrash = localStorage.getItem('ziticap:lastcrash') ?? '';
     lastAudio = localStorage.getItem('ziticap:lastaudio') ?? '';
   } catch {
@@ -211,6 +213,7 @@ function Diagnostics() {
     opfsWritable: typeof (globalThis as unknown as { FileSystemWritableFileStream?: unknown }).FileSystemWritableFileStream !== 'undefined',
     lastCrash: lastCrash ? JSON.parse(lastCrash) : null,
     lastAudio: lastAudio ? JSON.parse(lastAudio) : null,
+    lastExport: lastExport ? JSON.parse(lastExport) : null,
   };
   const text = JSON.stringify(info, null, 2);
   return (
